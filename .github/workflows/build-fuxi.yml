@@ -1,0 +1,94 @@
+name: Build fuxi GKI 5.15.167 (SukiSU Nova builtin-new + SUSFS)
+
+# 加固版：
+# - 只使用官方来源：Google AOSP 内核源码 + SukiSU-Nova 官方 builtin-new + SUSFS 官方补丁
+# - 三者 commit 全部锁定；GitHub Action 锁定 SHA
+# - 不注入 KernelPatch/KPM；不下载 APK；不访问其他外部服务
+# - 构建/打包脚本为本套件自写（scripts/build.sh）
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  KSU_VERSION: "35000"        # 必须与 SukiSU Nova 管理器 versionCode 一致
+  KSU_PKG: "com.sukisu.nova"  # SukiSU Nova 管理器包名
+  MANIFEST_REF: ""            # 留空自动探测 android13-5.15 的 2024-11 分支
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - name: Checkout build-kit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: 清理磁盘（AOSP 源码 + clang + 构建产物需要 ~30GB）
+        run: |
+          set -x
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache /usr/local/share/boost /opt/az \
+                      /usr/local/.ghcup /usr/lib/jvm 2>/dev/null || true
+          sudo apt-get clean
+          df -h /
+
+      - name: 增加 swap（Thin/Full-LTO 链接吃内存）
+        run: |
+          set -x
+          sudo rm -f /dsh-swapfile 2>/dev/null || true
+          sudo fallocate -l 16G /dsh-swapfile || sudo dd if=/dev/zero of=/dsh-swapfile bs=1M count=16384
+          sudo chmod 600 /dsh-swapfile
+          sudo mkswap /dsh-swapfile
+          sudo swapon /dsh-swapfile || true
+          free -h
+
+      - name: 安装依赖（repo / python3 / 构建工具链）
+        run: |
+          bash scripts/install-deps.sh
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          df -h /
+          nproc; free -h
+
+      - name: 构建内核（锁定 commit，失败即停）
+        env:
+          KSU_VERSION: ${{ env.KSU_VERSION }}
+          KSU_PKG: ${{ env.KSU_PKG }}
+          MANIFEST_REF: ${{ env.MANIFEST_REF }}
+        run: |
+          set -o pipefail
+          echo "[$(date +%T)] build step start"
+          timeout --signal=INT 10800 bash scripts/build.sh 2>&1 | tee build-run.log
+          rc=$?
+          echo "[$(date +%T)] build step end rc=$rc"
+          exit $rc
+
+      - name: 显示产物与来源信息
+        if: always()
+        run: |
+          echo "===== out ====="
+          ls -lh out || true
+          echo "===== BUILD_INFO ====="
+          cat out/BUILD_INFO.txt || true
+          echo "===== SHA256SUMS ====="
+          cat out/SHA256SUMS || true
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: fuxi-gki-kernel-susfs
+          path: |
+            out/boot-fuxi-*.img
+            out/Image
+            out/BUILD_INFO.txt
+            out/SHA256SUMS
+            out/build.log
+            out/.config
+            out/System.map
+            out/Module.symvers
+            build-run.log
+          retention-days: 30
+          if-no-files-found: warn
